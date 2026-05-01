@@ -7,12 +7,43 @@ from urllib.parse import quote
 class BaseLightfuzz:
     friendly_name = ""
     uses_interactsh = False
+    # When True, this submodule operates at the wire-format level and does
+    # NOT want the envelope system to unwrap incoming probe values or pack
+    # outgoing ones. Used by submodules whose payloads ARE the transport
+    # encoding (e.g. `serial`, whose base64/hex/PHP-raw payloads are already
+    # the exact bytes the server should receive).
+    skip_envelopes = False
 
     def __init__(self, lightfuzz, event):
         self.lightfuzz = lightfuzz
         self.event = event
         self.results = []
         self.parameter_name = self.event.data["name"]
+
+    def register_interactsh_tag(
+        self, *, name, description, severity, confidence, severity_dns=None, confidence_dns=None
+    ):
+        """Register a fresh interactsh subdomain tag and return `(tag, host)`.
+
+        Caller incorporates ``host`` into its payload, then sends via
+        ``self.standard_probe`` (or equivalent). ``severity_dns`` and
+        ``confidence_dns`` optionally override the emitted finding's
+        severity/confidence when the observed interaction is DNS-only.
+        """
+        tag = self.lightfuzz.helpers.rand_string(4, digits=False)
+        details = {
+            "event": self.event,
+            "name": name,
+            "description": description,
+            "severity": severity,
+            "confidence": confidence,
+        }
+        if severity_dns is not None:
+            details["severity_dns"] = severity_dns
+        if confidence_dns is not None:
+            details["confidence_dns"] = confidence_dns
+        self.lightfuzz.interactsh_subdomain_tags[tag] = details
+        return tag, f"{tag}.{self.lightfuzz.interactsh_domain}"
 
     @staticmethod
     def is_hex(s):
@@ -159,7 +190,7 @@ class BaseLightfuzz:
         """
         Executes a baseline probe to establish a baseline for comparison.
         """
-        if self.event.data.get("eventtype") in ["POSTPARAM", "BODYJSON"]:
+        if self.event.data.get("type") in ["POSTPARAM", "BODYJSON"]:
             method = "POST"
         else:
             method = "GET"
@@ -251,18 +282,39 @@ class BaseLightfuzz:
             metadata_string += (
                 f" Original Value: [{self.lightfuzz.helpers.truncate_string(self.event.data['original_value'], 200)}]"
             )
+        # Surface additional_params for param types where they're needed to reproduce findings
+        if self.event.data["type"] in ("POSTPARAM", "BODYJSON", "HEADER", "COOKIE"):
+            additional_params = self.event.data.get("additional_params", {})
+            if additional_params:
+                # Truncate individual values and the total string to keep descriptions manageable
+                truncated = {
+                    k: self.lightfuzz.helpers.truncate_string(str(v), 50) for k, v in additional_params.items()
+                }
+                params_str = self.lightfuzz.helpers.truncate_string(str(truncated), 500)
+                metadata_string += f" Additional Params: {params_str}"
         return metadata_string
 
     def incoming_probe_value(self, populate_empty=True):
         """
         Transparently modifies the incoming probe value (the original value of the WEB_PARAMETER), given any envelopes that may have been identified, so that fuzzing within the envelopes can occur.
+
+        Submodules that set `skip_envelopes = True` receive the raw outer
+        value unchanged — used when the submodule's payloads ARE the wire
+        format and should not be unwrapped.
         """
         envelopes = getattr(self.event, "envelopes", None)
-        probe_value = ""
-        if envelopes is not None:
+        probe_value = None
+        if envelopes is not None and not self.skip_envelopes:
             probe_value = envelopes.get_subparam()
             self.debug(f"incoming_probe_value (after unpacking): {probe_value} with envelopes [{envelopes}]")
-        if not probe_value:
+        elif envelopes is not None and self.skip_envelopes:
+            # Honor the outer-only opt-out: return the raw original value.
+            probe_value = self.event.data.get("original_value")
+            self.debug(
+                f"incoming_probe_value (skip_envelopes=True): returning raw outer value [{probe_value}] "
+                f"instead of unwrapping [{envelopes}]"
+            )
+        if probe_value is None or probe_value == "":
             if populate_empty is True:
                 probe_value = self.lightfuzz.helpers.rand_string(10, numeric_only=True)
             else:
@@ -275,10 +327,19 @@ class BaseLightfuzz:
         Transparently packs the outgoing probe value (fuzz probe being sent to the target) through
         any envelopes that may have been identified, so that fuzzing within the envelopes can occur.
 
+        Submodules that set `skip_envelopes = True` have their probe sent
+        unchanged — used when the probe's bytes ARE the wire format and
+        should not be re-encoded.
+
         Uses pack_value() to avoid mutating the envelope's internal state, preventing cross-contamination
         between submodules that share the same event/envelope object.
         """
         self.debug(f"outgoing_probe_value (before packing): {outgoing_probe_value} / {self.event}")
+        if self.skip_envelopes:
+            self.debug(
+                f"outgoing_probe_value (skip_envelopes=True): bypassing envelope packing for [{outgoing_probe_value}]"
+            )
+            return outgoing_probe_value
         envelopes = getattr(self.event, "envelopes", None)
         if envelopes is not None:
             outgoing_probe_value = envelopes.pack_value(outgoing_probe_value)

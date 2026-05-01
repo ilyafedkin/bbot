@@ -2,6 +2,7 @@ import importlib
 from bbot.modules.base import BaseModule
 
 from bbot.errors import InteractshError
+from bbot.core.helpers.misc import get_waf_strings
 
 
 class lightfuzz(BaseModule):
@@ -60,6 +61,15 @@ class lightfuzz(BaseModule):
                 return False, f"Invalid Lightfuzz submodule ({submodule_name}) specified in enabled_modules"
             self.submodules[submodule_name] = submodule_class
 
+        waf_strings = get_waf_strings()
+        self.waf_yara_rules = self.helpers.yara.compile_strings(waf_strings, nocase=True)
+        # Serial submodule needs WAF + general error strings in one rule
+        from bbot.modules.lightfuzz.submodules.serial import serial
+
+        self.serial_general_error_yara_rules = self.helpers.yara.compile_strings(
+            serial.GENERAL_ERROR_STRINGS + waf_strings, nocase=True
+        )
+
         interactsh_needed = any(submodule.uses_interactsh for submodule in self.submodules.values())
         if interactsh_needed and not self.interactsh_disable:
             try:
@@ -78,7 +88,9 @@ class lightfuzz(BaseModule):
         if full_id:
             if "." in full_id:
                 details = self.interactsh_subdomain_tags.get(full_id.split(".")[0])
-                if not details["event"]:
+                if not details or not details.get("event"):
+                    # Callback for a subdomain we didn't register, or whose
+                    # tag entry is incomplete — ignore rather than NPE.
                     return
                 protocol = r.get("protocol", "dns").lower()
                 severity = details.get("severity", "HIGH")
@@ -225,6 +237,12 @@ class lightfuzz(BaseModule):
             url = parsed_url.geturl() if parsed_url else "unknown"
             self.debug(f"Skipping {event.type} because it is likely to be blocked by a WAF. URL: {url}")
             return False
+
+        # Skip WEB_PARAMETERs on static-asset URLs (pdf, doc, xml, etc.) — fuzzing them is pointless
+        if event.type == "WEB_PARAMETER":
+            ext = getattr(event, "url_extension", None)
+            if ext and ext in self.scan.config.get("url_extension_static", []):
+                return False, f"skipping WEB_PARAMETER on static-asset URL (.{ext})"
 
         # If we've disabled fuzzing POST parameters, back out of POSTPARAM WEB_PARAMETER events as quickly as possible
         if event.type == "WEB_PARAMETER" and self.disable_post and event.data["type"] == "POSTPARAM":

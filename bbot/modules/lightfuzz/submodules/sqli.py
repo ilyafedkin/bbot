@@ -69,6 +69,65 @@ class sqli(BaseLightfuzz):
         else:
             return False
 
+    async def _confirm_code_change(self, probe_value, cookies, initial_status_codes, rounds=2):
+        """Run additional confirmation rounds with fresh baselines to rule out transient server/CDN flaps.
+
+        Each round creates a new HttpCompare (fresh baseline pair) and re-runs both probes.
+        Returns True only if every round produces the same (baseline, sq, dq) status codes
+        as the initial detection and the baseline status code is stable across all rounds.
+        """
+        for i in range(rounds):
+            try:
+                fresh_compare = self.compare_baseline(
+                    self.event.data["type"], probe_value, cookies, additional_params_populate_empty=True
+                )
+                sq = await self.compare_probe(
+                    fresh_compare,
+                    self.event.data["type"],
+                    f"{probe_value}'",
+                    cookies,
+                    additional_params_populate_empty=True,
+                )
+                dq = await self.compare_probe(
+                    fresh_compare,
+                    self.event.data["type"],
+                    f"{probe_value}''",
+                    cookies,
+                    additional_params_populate_empty=True,
+                )
+            except HttpCompareError as e:
+                self.debug(f"Confirmation round {i + 1} baseline unstable: {e}")
+                return False
+
+            if not sq[3] or not dq[3]:
+                self.debug(f"Confirmation round {i + 1} failed to get responses")
+                return False
+
+            round_status_codes = (
+                fresh_compare.baseline.status_code,
+                sq[3].status_code,
+                dq[3].status_code,
+            )
+
+            # Baseline must be stable across rounds
+            if round_status_codes[0] != initial_status_codes[0]:
+                self.debug(
+                    f"Confirmation round {i + 1} baseline status code changed "
+                    f"({initial_status_codes[0]} -> {round_status_codes[0]}), discarding as flappy"
+                )
+                return False
+
+            if round_status_codes != initial_status_codes:
+                self.debug(
+                    f"Confirmation round {i + 1} status codes changed: "
+                    f"expected {initial_status_codes}, got {round_status_codes}"
+                )
+                return False
+
+            self.debug(f"Confirmation round {i + 1} passed: {round_status_codes}")
+
+        return True
+
     async def fuzz(self):
         cookies = self.event.data.get("assigned_cookies", {})
         probe_value = self.incoming_probe_value(populate_empty=True)
@@ -119,25 +178,61 @@ class sqli(BaseLightfuzz):
                     if "code" in single_quote[1] and (
                         single_quote[3].status_code != double_single_quote[3].status_code
                     ):
-                        self.results.append(
-                            {
-                                "name": "Possible SQL Injection",
-                                "severity": "HIGH",
-                                "confidence": "MEDIUM",
-                                "description": f"Possible SQL Injection. {self.metadata()} Detection Method: [Single Quote/Two Single Quote, Code Change ({http_compare.baseline.status_code}->{single_quote[3].status_code}->{double_single_quote[3].status_code})]",
-                            }
-                        )
+                        # Check if the status code change is due to a WAF, not SQL injection
+                        is_waf = False
+                        if single_quote[3].status_code == 403:
+                            waf_matches = await self.lightfuzz.helpers.yara.match(
+                                self.lightfuzz.waf_yara_rules, single_quote[3].text
+                            )
+                            if waf_matches:
+                                self.debug(
+                                    "Single quote probe returned 403 with WAF signature, "
+                                    "suppressing SQL injection finding"
+                                )
+                                is_waf = True
+                        if not is_waf:
+                            # Confirmation loop: require 2 additional rounds with fresh baselines
+                            # to confirm the status-code triplet is stable and not a transient CDN/server flap.
+                            # TODO: apply this same confirmation pattern to other submodules that use compare_probe-based detection.
+                            initial_status_codes = (
+                                http_compare.baseline.status_code,
+                                single_quote[3].status_code,
+                                double_single_quote[3].status_code,
+                            )
+                            confirmed = await self._confirm_code_change(probe_value, cookies, initial_status_codes)
+                            if confirmed:
+                                self.results.append(
+                                    {
+                                        "name": "Possible SQL Injection",
+                                        "severity": "HIGH",
+                                        "confidence": "MEDIUM",
+                                        "description": f"Possible SQL Injection. {self.metadata()} Detection Method: [Single Quote/Two Single Quote, Code Change ({initial_status_codes[0]}->{initial_status_codes[1]}->{initial_status_codes[2]})]",
+                                    }
+                                )
             else:
                 self.debug("Failed to get responses for both single_quote and double_single_quote")
         except HttpCompareError as e:
             self.verbose(f"Encountered HttpCompareError Sending Compare Probe: {e}")
 
-        # These are common SQL injection payloads for inducing an intentional delay across several different SQL database types
+        # Time-based blind SQLi payloads across DB families. Each probe is engineered
+        # to fire its delay exactly once so the measured elapsed time stays close to
+        # self.expected_delay regardless of table row count. Row-independent variants
+        # use `IS NOT NULL` (since SLEEP returns 0 — not NULL) combined with `LIMIT 1`
+        # to force a single match on the first row scanned.
         standard_probe_strings = [
-            f"'||pg_sleep({str(self.expected_delay)})--",  # postgres
-            f"1' AND (SLEEP({str(self.expected_delay)})) AND '",  # mysql
-            f"' AND (SELECT FROM DBMS_LOCK.SLEEP({str(self.expected_delay)})) AND '1'='1"  # oracle (not tested)
-            f"; WAITFOR DELAY '00:00:{str(self.expected_delay)}'--",  # mssql (not tested)
+            # postgres
+            f"'||pg_sleep({self.expected_delay})--",
+            f"' OR (SELECT TRUE FROM pg_sleep({self.expected_delay})) LIMIT 1-- -",
+            # mysql (row-dependent; fires once when original_value matches a row)
+            f"1' AND (SLEEP({self.expected_delay})) AND '",
+            # mysql (row-independent; one SLEEP, exits on first row via LIMIT 1)
+            f"' OR SLEEP({self.expected_delay}) IS NOT NULL LIMIT 1-- -",
+            f" OR SLEEP({self.expected_delay}) IS NOT NULL LIMIT 1-- -",
+            # oracle (DUAL is single-row so DBMS_LOCK.SLEEP fires once)
+            f"' AND (SELECT 1 FROM DUAL WHERE DBMS_LOCK.SLEEP({self.expected_delay})=0) AND '1'='1",
+            # mssql (stacked query, fires once)
+            f"'; WAITFOR DELAY '00:00:{self.expected_delay}'--",
+            f"; WAITFOR DELAY '00:00:{self.expected_delay}'--",
         ]
 
         baseline_1 = await self.standard_probe(
