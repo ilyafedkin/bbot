@@ -92,7 +92,7 @@ class neo4j(BaseOutputModule):
                 src_id = all_ids[parent.id]
                 dst_id = all_ids[event.id]
             except KeyError as e:
-                self.error(f'Error "{e}" correlating {parent.id}:{parent.data} --> {event.id}:{event.data}')
+                self.error(f'Error "{e}" correlating {parent.id}:{parent.data} --> {event.id}:{event.pretty_string}')
                 continue
             rel_ids.append((src_id, module, timestamp, dst_id))
 
@@ -108,7 +108,7 @@ class neo4j(BaseOutputModule):
                 # we pop the timestamp because it belongs on the relationship
                 event_json.pop("timestamp")
                 # nested data types aren't supported in neo4j
-                for key in ("dns_children", "discovery_path"):
+                for key in ("dns_children", "discovery_path", "host_metadata"):
                     if key in event_json:
                         event_json[key] = json.dumps(event_json[key])
                 insert_data.append(event_json)

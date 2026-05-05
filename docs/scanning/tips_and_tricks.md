@@ -45,6 +45,21 @@ If you have a fast internet connection or are running BBOT from a cloud VM, you 
 bbot -t evilcorp.com -f subdomain-enum -c dns.brute_threads=5000
 ```
 
+### Speed Up Scans with More DNS Resolvers
+
+By far the most effective way to speed up a BBOT scan is to **add more resolvers to `/etc/resolv.conf`**. BBOT's DNS engine (blastdns) spins up ten workers per resolver, so more resolvers = more parallelism = faster scans.
+
+For OSINT, it's critical that every resolver is **unfiltered**. Specialized resolvers that try to block ads, malicious domains, etc. will intentionally omit results. Below is a sample `/etc/resolv.conf` with 11 unfiltered public resolvers:
+
+```conf
+--8<-- "docs/data/resolv-sample.conf"
+```
+
+Copy this to `/etc/resolv.conf` (or append the `nameserver` lines to your existing config). With all 11 resolvers, blastdns will run 110 workers in parallel instead of the typical 10-30 you get from a default OS config.
+
+!!! tip
+    If your system uses `systemd-resolved` or `resolvconf`, you may need to configure the upstream forwarders there instead of editing `/etc/resolv.conf` directly.
+
 ### Web Spider
 
 The web spider is great for finding juicy data like subdomains, email addresses, and javascript secrets buried in webpages. However since it can lengthen the duration of a scan, it's disabled by default. To enable the web spider, you must increase the value of `web.spider_distance`.
@@ -108,24 +123,6 @@ config:
 bbot -t evilcorp.com -p skip_cdns.yml
 ```
 
-### Ingest BBOT Data Into SIEM (Elastic, Splunk)
-
-If your goal is to run a BBOT scan and later feed its data into a SIEM such as Elastic, be sure to enable this option when scanning:
-
-```bash
-bbot -t evilcorp.com -c modules.json.siem_friendly=true
-```
-
-This ensures the `.data` event attribute is always the same type (a dictionary), by nesting it like so:
-```json
-{
-  "type": "DNS_NAME",
-  "data": {
-    "DNS_NAME": "blacklanternsecurity.com"
-  }
-}
-```
-
 ### Custom HTTP Proxy
 
 Web pentesters may appreciate BBOT's ability to quickly populate Burp Suite site maps for all subdomains in a target. If your scan includes gowitness, this will capture the traffic as if you manually visited each website in your browser -- including auxiliary web resources and javascript API calls. To accomplish this, set the `web.http_proxy` config option like so:
@@ -152,20 +149,28 @@ By default, BBOT only shows in-scope events (with a few exceptions for things li
 bbot -f subdomain-enum -t evilcorp.com -c scope.report_distance=2
 ~~~
 
-### Speed Up Scans By Disabling DNS Resolution
+### Speed Up Scans with `--fast-mode`
+
+If you have a ready list of hosts/urls and just want to scan them as fast as possible without any extra discovery, use `--fast-mode`. It's a CLI alias for `--preset fast`, which disables non-essential speculation and DNS resolution:
+
+```yaml
+--8<-- "bbot/presets/fast.yml"
+```
 
 If you already have a list of discovered targets (e.g. URLs), you can speed up the scan by skipping BBOT's DNS resolution. You can do this by setting `dns.disable` to `true`:
 
+If you don't care about DNS-based scope checks, you can go even further by completely disabling DNS resolution:
+
 ~~~bash
 # completely disable DNS resolution
-bbot -m httpx gowitness wappalyzer -t urls.txt -c dns.disable=true
+bbot -m httpx gowitness -t urls.txt -c dns.disable=true
 ~~~
 
-Note that the above setting _completely_ disables DNS resolution, meaning even `A` and `AAAA` records are not resolved. This can cause problems if you're using an IP whitelist or blacklist. In this case, you'll want to use `dns.minimal` instead:
+Note that the above setting _completely_ disables DNS, meaning even `A` and `AAAA` records are not resolved. This can cause problems if you're using an IP whitelist or blacklist. In this case, you'll want to use `dns.minimal` instead:
 
 ~~~bash
 # only resolve A and AAAA records
-bbot -m httpx gowitness wappalyzer -t urls.txt -c dns.minimal=true
+bbot -m httpx gowitness -t urls.txt -c dns.minimal=true
 ~~~
 
 ## FAQ
