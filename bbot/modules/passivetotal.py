@@ -1,4 +1,5 @@
 from bbot.modules.templates.subdomain_enum import subdomain_enum_apikey
+from bbot.core.config.models import BaseModuleConfig, Field
 
 
 class passivetotal(subdomain_enum_apikey):
@@ -9,10 +10,12 @@ class passivetotal(subdomain_enum_apikey):
         "description": "Query the PassiveTotal API for subdomains",
         "created_date": "2022-08-08",
         "author": "@TheTechromancer",
-        "auth_required": True,
     }
-    options = {"api_key": ""}
-    options_desc = {"api_key": "PassiveTotal API Key in the format of 'username:api_key'"}
+
+    class Config(BaseModuleConfig):
+        api_key: str = Field(
+            "", description="PassiveTotal API Key in the format of 'username:api_key'", sensitive=True, mandatory=True
+        )
 
     base_url = "https://api.passivetotal.org/v2"
 
